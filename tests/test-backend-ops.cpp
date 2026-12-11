@@ -15770,6 +15770,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 8192,  2, 1, 1 }, 2051, true));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 33024, 4, 1, 1 }, 2051, true));
 
+    // qwen4exp indexer: 512 picks over the pooled blocks of a 512-token ubatch (n_pool = depth / 4)
+    for (int64_t n_pool : { 2048, 8192, 16384, 32768, 65536 }) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { n_pool, 512, 1, 1 }, 512));
+    }
+
     // rows that CUDA processes in several chunks (bitonic, radix)
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 500,  40000, 1, 1 }, 16));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1100, 33000, 1, 1 }, 16));
@@ -17523,6 +17528,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_conv_transpose_1d({4096, 192,  1, 1}, {4,  96,  192,  1}, 2, 0, 1));
 
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2, 1, 1, 1}, 1));
+    // qwen4exp indexer: 512 picks over the pooled blocks of a 512-token ubatch (n_pool = depth / 4)
+    for (int64_t n_pool : { 2048, 8192, 16384, 32768, 65536 }) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { n_pool, 512, 1, 1 }, 512));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { n_pool, 1, 1, 1 }, 512)); // decode
+    }
     // widths around the tiling threshold
     for (auto cols : {4096, 8192, 12288, 16384, 24576, 32768, 65536, 131072}) {
         for (auto nrows : {1, 16}) {

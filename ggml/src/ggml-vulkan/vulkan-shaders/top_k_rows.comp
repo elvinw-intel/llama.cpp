@@ -1,0 +1,231 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+
+// The internal op "ggml_internal_top_k_rows" (qwen4exp QSA), see ggml_compute_forward_top_k_rows.
+// One workgroup per group of n_group rows (or per row when n_group == 1): the picks of the group are sorted in shared
+// memory, so the work does not depend on the number of blocks (and so on the context depth), then
+//   n_group == 1: the picks of the row in pick order, n_blk cells each, then the extra cells of the row, then -1
+//   n_group  > 1: the picks live in any row of the group, once each in pick order, then the extra cells of each row
+// The result is the list of cells (I32) or each row's mask over the list (F16, F32). The op only moves bits.
+// (A rank-per-entry variant over several workgroups, as in the CUDA kernel, measured 2x slower for decode on Arc B70.)
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+layout(constant_id = 1) const uint MAX_KEYS   = 4096; // power of two, >= BLOCK_SIZE
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_res;
+    uint n_kv;
+    uint n_group;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;     // 0: a pick is a cell
+    uint n_extra;
+    uint has_score;
+    uint ne1;       // rows of top_k
+    uint ne2;
+    uint d_ne1;     // rows of dst per (i2, i3)
+    uint n_keys;    // power of two >= n_group*n_top
+    uint is_list;
+    uint ninf;      // bits of -inf in the result type
+
+    uint k_offset;
+    uint s_offset;
+    uint b_offset;
+    uint e_offset;
+    uint d_offset;
+};
+
+layout(binding = 0, std430) readonly  buffer K { int  data_k[]; };
+layout(binding = 1, std430) readonly  buffer S { uint data_s[]; };
+layout(binding = 2, std430) readonly  buffer B { int  data_b[]; };
+layout(binding = 3, std430) readonly  buffer E { int  data_e[]; };
+layout(binding = 4, std430) writeonly buffer D { OUT_TYPE data_d[]; };
+
+shared uint keys[MAX_KEYS];
+shared uint scan[BLOCK_SIZE];
+
+const uint KEY_NONE = 0xFFFFFFFFu;
+
+// score > -inf
+bool is_live(const uint s) {
+    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+bool pick_live(const int p, const uint src_row) {
+    if (p < 0 || uint(p) >= n_pick) {
+        return false;
+    }
+    return has_score == 0 || is_live(data_s[s_offset + src_row*n_pick + uint(p)]);
+}
+
+int block_cell(const uint p, const uint i) {
+    return n_blk == 0 ? int(p) : data_b[b_offset + p*n_blk + i];
+}
+
+void store(const uint d_row, const uint e, const int c, const bool keep) {
+    const uint idx = d_offset + d_row*n_res + e;
+    if (is_list != 0) {
+        data_d[idx] = OUT_TYPE(uint(c));
+    } else {
+        data_d[idx] = OUT_TYPE(keep ? 0u : ninf);
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+
+    const uint g  = gl_WorkGroupID.x;
+    const uint i2 = gl_WorkGroupID.y;
+    const uint i3 = gl_WorkGroupID.z;
+
+    const uint src_base = (i3*ne2 + i2)*ne1;   // row 0 of top_k, score, extra at (i2, i3)
+    const uint dst_base = (i3*ne2 + i2)*d_ne1; // row 0 of dst at (i2, i3)
+    const uint n_cell   = max(n_blk, 1u);
+
+    // load the keys: grouped (pick << 5 | row) of the live picks, else the picks in signed order
+    for (uint k = tid; k < n_keys; k += BLOCK_SIZE) {
+        uint key = KEY_NONE;
+        if (n_group > 1) {
+            const uint j  = k / n_top;
+            const uint i1 = g*n_group + j;
+            if (j < n_group && i1 < ne1) {
+                const int p = data_k[k_offset + (src_base + i1)*n_top + k % n_top];
+                if (pick_live(p, src_base + i1)) {
+                    key = (uint(p) << 5) | j;
+                }
+            }
+        } else if (k < n_top) {
+            key = uint(data_k[k_offset + (src_base + g)*n_top + k]) ^ 0x80000000u;
+        }
+        keys[k] = key;
+    }
+    barrier();
+
+    // bitonic sort, ascending
+    for (uint size = 2; size <= n_keys; size <<= 1) {
+        for (uint stride = size >> 1; stride > 0; stride >>= 1) {
+            for (uint i = tid; i < n_keys; i += BLOCK_SIZE) {
+                const uint ixj = i ^ stride;
+                if (ixj > i) {
+                    const uint a = keys[i];
+                    const uint b = keys[ixj];
+                    if ((a > b) == ((i & size) == 0)) {
+                        keys[i]   = b;
+                        keys[ixj] = a;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (n_group == 1) {
+        // the picks of the row in pick order, dead picks keep their slots with -1
+        const uint d_row = dst_base + g;
+        for (uint e = tid; e < n_res; e += BLOCK_SIZE) {
+            int c = -1;
+            if (e < n_top*n_cell) {
+                const int p = int(keys[e / n_cell] ^ 0x80000000u);
+                if (pick_live(p, src_base + g)) {
+                    c = block_cell(uint(p), e % n_cell);
+                }
+            } else if (e < n_top*n_cell + n_extra) {
+                c = data_e[e_offset + (src_base + g)*n_extra + (e - n_top*n_cell)];
+            }
+            if (c < 0 || uint(c) >= n_kv) {
+                c = -1;
+            }
+            store(d_row, e, c, c >= 0);
+        }
+        return;
+    }
+
+    // grouped: one list entry per distinct live pick, at the rank of its first key among the distinct picks
+    const uint chunk = max(n_keys / BLOCK_SIZE, 1u);
+    const uint k0    = tid*chunk;
+
+    uint n_head = 0;
+    for (uint i = k0; i < k0 + chunk && i < n_keys; ++i) {
+        const uint key = keys[i];
+        if (key != KEY_NONE && (i == 0 || (keys[i - 1] >> 5) != (key >> 5))) {
+            n_head++;
+        }
+    }
+    scan[tid] = n_head;
+    barrier();
+
+    // inclusive scan of the head counts
+    for (uint off = 1; off < BLOCK_SIZE; off <<= 1) {
+        const uint v = tid >= off ? scan[tid - off] : 0;
+        barrier();
+        scan[tid] += v;
+        barrier();
+    }
+    const uint n_listed = scan[BLOCK_SIZE - 1];
+    uint rank = scan[tid] - n_head;
+
+    for (uint i = k0; i < k0 + chunk && i < n_keys; ++i) {
+        const uint key = keys[i];
+        if (key == KEY_NONE || (i > 0 && (keys[i - 1] >> 5) == (key >> 5))) {
+            continue;
+        }
+        const uint p = key >> 5;
+        uint rows = 0;
+        for (uint m = i; m < n_keys && keys[m] != KEY_NONE && (keys[m] >> 5) == p; ++m) {
+            rows |= 1u << (keys[m] & 31u);
+        }
+        for (uint b = 0; b < n_cell; ++b) {
+            const uint e = rank*n_cell + b;
+            if (e >= n_res) {
+                break;
+            }
+            int c = block_cell(p, b);
+            if (c < 0 || uint(c) >= n_kv) {
+                c = -1;
+            }
+            if (is_list != 0) {
+                store(dst_base + g, e, c, false);
+            } else {
+                for (uint j = 0; j < n_group; ++j) {
+                    store(dst_base + g*n_group + j, e, c, c >= 0 && ((rows >> j) & 1u) != 0);
+                }
+            }
+        }
+        rank++;
+    }
+
+    // each row's own extra cells, then the padding
+    const uint e_extra = n_listed*n_cell;
+    for (uint k = tid; k < n_group*n_extra; k += BLOCK_SIZE) {
+        const uint e = e_extra + k;
+        if (e >= n_res) {
+            break;
+        }
+        const uint j  = k / n_extra;
+        const uint i1 = g*n_group + j;
+        int c = i1 < ne1 ? data_e[e_offset + (src_base + i1)*n_extra + k % n_extra] : -1;
+        if (c < 0 || uint(c) >= n_kv) {
+            c = -1;
+        }
+        if (is_list != 0) {
+            store(dst_base + g, e, c, false);
+        } else {
+            for (uint jj = 0; jj < n_group; ++jj) {
+                store(dst_base + g*n_group + jj, e, c, c >= 0 && jj == j);
+            }
+        }
+    }
+    for (uint e = e_extra + n_group*n_extra + tid; e < n_res; e += BLOCK_SIZE) {
+        if (is_list != 0) {
+            store(dst_base + g, e, -1, false);
+        } else {
+            for (uint j = 0; j < n_group; ++j) {
+                store(dst_base + g*n_group + j, e, -1, false);
+            }
+        }
+    }
+}

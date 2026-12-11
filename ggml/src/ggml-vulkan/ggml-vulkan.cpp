@@ -4466,6 +4466,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
 
+    {
+        // the sort needs power of two sizes, the keys of a group take shared memory next to the scan of the workgroup
+        const uint32_t wg = device->properties.limits.maxComputeWorkGroupInvocations >= 256 && device->properties.limits.maxComputeWorkGroupSize[0] >= 256 ? 256 : 128;
+        const uint32_t shmem = device->properties.limits.maxComputeSharedMemorySize;
+        uint32_t max_keys = 4096;
+        while (max_keys > wg && (max_keys + wg) * sizeof(uint32_t) > shmem) {
+            max_keys /= 2;
+        }
+        device->top_k_rows_max_keys = max_keys;
+        ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_16, "top_k_rows_16", top_k_rows_16_len, top_k_rows_16_data, "main", 5, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {wg, max_keys}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_top_k_rows_32, "top_k_rows_32", top_k_rows_32_len, top_k_rows_32_data, "main", 5, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {wg, max_keys}, 1);
+    }
+
     for (auto &s : device->pipeline_solve_tri_f32) {
         const vk_solve_tri_pipeline_state &state = s.first;
 
@@ -8755,6 +8768,75 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
 }
 
+bool ggml_vk_is_top_k_rows(const ggml_tensor * op) {
+    const char * id = ggml_internal_op_id(op);
+    return id != nullptr && strcmp(id, "ggml_internal_top_k_rows") == 0;
+}
+
+// the number of sort keys of one workgroup: the picks of a group of rows, or of one row
+static uint32_t ggml_vk_top_k_rows_n_keys(const ggml_tensor * op) {
+    const int64_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t n_top   = op->src[0]->ne[0];
+    const int64_t n       = std::max<int64_t>(1, n_group > 1 ? n_group*n_top : n_top);
+    uint64_t n_keys = 1;
+    while ((int64_t) n_keys < n) {
+        n_keys *= 2;
+    }
+    return (uint32_t) std::min<uint64_t>(n_keys, UINT32_MAX);
+}
+
+void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[0];
+    const ggml_tensor * score  = dst->src[1];
+    const ggml_tensor * blocks = dst->src[2];
+    const ggml_tensor * extra  = dst->src[3];
+    VK_LOG_DEBUG("ggml_vk_top_k_rows(" << top_k << ", " << score << ", " << blocks << ", " << extra << ", " << dst << ")");
+
+    const uint32_t n_kv    = (uint32_t) ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const uint32_t n_group = (uint32_t) std::max(1, ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1));
+    const uint32_t ne1     = (uint32_t) top_k->ne[1];
+    const uint32_t n_grp1  = (ne1 + n_group - 1)/n_group;
+
+    vk_pipeline pipeline = dst->type == GGML_TYPE_F16 ? ctx->device->pipeline_top_k_rows_16 : ctx->device->pipeline_top_k_rows_32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, top_k, true);
+    const vk_subbuffer s_buf = score  ? ggml_vk_tensor_subbuffer(ctx, score,  true) : k_buf;
+    const vk_subbuffer b_buf = blocks ? ggml_vk_tensor_subbuffer(ctx, blocks, true) : k_buf;
+    const vk_subbuffer e_buf = extra  ? ggml_vk_tensor_subbuffer(ctx, extra,  true) : k_buf;
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    const uint32_t ninf = dst->type == GGML_TYPE_F16 ? 0xFC00u : 0xFF800000u;
+
+    const vk_op_top_k_rows_push_constants pc = {
+        (uint32_t) dst->ne[0],
+        n_kv,
+        n_group,
+        (uint32_t) top_k->ne[0],
+        (uint32_t) (blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv),
+        blocks ? (uint32_t) blocks->ne[0] : 0,
+        extra  ? (uint32_t) extra->ne[0]  : 0,
+        score  ? 1u : 0u,
+        ne1,
+        (uint32_t) top_k->ne[2],
+        (uint32_t) dst->ne[1],
+        ggml_vk_top_k_rows_n_keys(dst),
+        dst->type == GGML_TYPE_I32 ? 1u : 0u,
+        ninf,
+        get_misalign_bytes(ctx, top_k) / (uint32_t) sizeof(int32_t),
+        score  ? get_misalign_bytes(ctx, score)  / (uint32_t) sizeof(float)   : 0,
+        blocks ? get_misalign_bytes(ctx, blocks) / (uint32_t) sizeof(int32_t) : 0,
+        extra  ? get_misalign_bytes(ctx, extra)  / (uint32_t) sizeof(int32_t) : 0,
+        get_misalign_bytes(ctx, dst) / (uint32_t) ggml_type_size(dst->type),
+    };
+
+    // one workgroup per group of rows, or per row
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { k_buf, s_buf, b_buf, e_buf, d_buf }, pc,
+        { n_group > 1 ? n_grp1 : ne1, (uint32_t) top_k->ne[2], (uint32_t) top_k->ne[3] });
+}
+
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -9908,7 +9990,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
-    bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
+    // Row lists (the QSA selections: per token at decode, per group of tokens in a prompt) end with padding and can
+    // leave whole tiles unseen by every row of the slice, so skip them as CUDA does with KV_max. With GQA every
+    // workgroup reads the bits of row block 0, which has to hold all rows of the slice.
+    static const bool disable_rows_mask_opt = getenv("GGML_VK_FA_ROWS_MASK_OPT_DISABLE") != nullptr;
+    const bool rows_mask_opt = !disable_rows_mask_opt && use_kv_rows && nem1 >= 1 &&
+                               (gqa_ratio == 1 || nem1 <= tuning_params.block_rows);
+    bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || rows_mask_opt) && (nem0 * nem1 > 32768 || rows_mask_opt) && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
@@ -13656,8 +13744,18 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t k = dst->ne[0];
 
     // tournament path is faster where it fits; use radix-select only past its k limit
+    // a large k (the qwen4exp indexer: 512 of n_kv/4 pools per token) is faster with radix-select, the tournament
+    // reduces only k/(2^p) per pass there: 3-15x for a prompt's rows, 1.6-2.7x for a single (decode) row of 2k-32k
+    // columns; a single row of 64k columns is faster on the tournament, which splits the row over workgroups (Arc B70)
+    // GGML_VK_TOPK_RADIX_MIN_COLS=n overrides: radix for ncols >= n and k >= 64 at any row count, 0 disables
+    static const int64_t radix_min_cols = [] {
+        const char * s = getenv("GGML_VK_TOPK_RADIX_MIN_COLS");
+        return s ? (int64_t) std::strtoul(s, nullptr, 10) : (int64_t) -1;
+    }();
+    const bool radix_wide = radix_min_cols < 0 ? ncols >= 2048 && ((nrows >= 2 && k >= 128) || (k >= 256 && ncols <= 49152))
+                                               : (radix_min_cols > 0 && ncols >= radix_min_cols && k >= 64);
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    if (radix_wide || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
@@ -15065,6 +15163,14 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
     case GGML_OP_TOP_K_MASK:
         ggml_vk_top_k_mask(ctx, compute_ctx, node);
+
+        break;
+
+    case GGML_OP_CUSTOM:
+        if (!ggml_vk_is_top_k_rows(node)) {
+            return false;
+        }
+        ggml_vk_top_k_rows(ctx, compute_ctx, node);
 
         break;
 
@@ -18470,6 +18576,46 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 }
                 return true;
+            }
+        case GGML_OP_CUSTOM:
+            {
+                // only the internal op of the qwen4exp QSA row lists, see top_k_rows.comp
+                if (!ggml_vk_is_top_k_rows(op)) {
+                    return false;
+                }
+                const ggml_tensor * top_k  = op->src[0];
+                const ggml_tensor * score  = op->src[1];
+                const ggml_tensor * blocks = op->src[2];
+                const ggml_tensor * extra  = op->src[3];
+                if (op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                if (!top_k || top_k->type != GGML_TYPE_I32 || top_k->ne[0] < 1 ||
+                    (score && score->type != GGML_TYPE_F32) || (blocks && blocks->type != GGML_TYPE_I32) ||
+                    (extra && extra->type != GGML_TYPE_I32)) {
+                    return false;
+                }
+                // the shader indexes the inputs and the result as contiguous tensors
+                for (const ggml_tensor * t : {top_k, score, blocks, extra, (const ggml_tensor *) op}) {
+                    if (t && !ggml_is_contiguous(t)) {
+                        return false;
+                    }
+                }
+                const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+                // a group marks its rows in the low 5 bits of a key
+                if (n_group < 1 || n_group > 32 || n_pick >= (1 << 27) - 1) {
+                    return false;
+                }
+                if (ggml_vk_top_k_rows_n_keys(op) > device->top_k_rows_max_keys) {
+                    return false;
+                }
+                if ((uint64_t) ggml_nelements(op) > UINT32_MAX || (score && (uint64_t) ggml_nelements(score) > UINT32_MAX)) {
+                    return false;
+                }
+                const int64_t n_wg = n_group > 1 ? (top_k->ne[1] + n_group - 1)/n_group : top_k->ne[1];
+                const auto & max_wg = device->properties.limits.maxComputeWorkGroupCount;
+                return n_wg <= max_wg[0] && top_k->ne[2] <= max_wg[1] && top_k->ne[3] <= max_wg[2];
             }
         case GGML_OP_TOP_K_MASK:
             {
