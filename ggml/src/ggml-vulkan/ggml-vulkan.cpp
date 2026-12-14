@@ -4507,6 +4507,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const char * li_data = device->fp16 ? lightning_indexer_f32_data : lightning_indexer_f32_fp32_data;
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
+    // f16 tiles of the device's coopmat shape with f32 accumulation; must match the shared arrays of
+    // lightning_indexer_cm1.comp (64 keys, 32 tokens, head size 128 per workgroup)
+    {
+        const uint32_t li_cm1_shmem = 64 * 34 * 8 + 32 * 34 * 8 + 2 * 64 * 36 * 4 + 32 * 4 + 16 * 2;
+        const uint32_t tm = device->coopmat_m, tn = device->coopmat_n, tk = device->coopmat_k;
+        const bool shape_ok = tm > 0 && tn > 0 && tk > 0 && 64 % tm == 0 && 32 % tn == 0 && 128 % tk == 0 && tk % 4 == 0 && tn % 4 == 0;
+        if (device->coopmat_support && device->coopmat_acc_f32_support && shape_ok && device->fp16 &&
+            li_cm1_shmem <= device->properties.limits.maxComputeSharedMemorySize) {
+            // Intel and RDNA run the matrix instructions on their narrow subgroups
+            const bool narrow = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_AMD) && device->subgroup_size_control;
+            const uint32_t sg = narrow ? device->subgroup_min_size : device->subgroup_size;
+            for (ggml_type k_type : lightning_indexer_k_types) {
+                const std::string name = "lightning_indexer_cm1_" + std::string(ggml_type_name(k_type)) + "_k_f32";
+                ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_f32[k_type], name.c_str(), lightning_indexer_f32_cm1_len, lightning_indexer_f32_cm1_data,
+                                        "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), 4 * sg, tm, tn, tk}, 1, true,
+                                        device->subgroup_size_control, device->subgroup_size_control ? sg : 0);
+            }
+        }
+    }
 
     {
         const uint32_t gdn_sizes[] = {16, 32, 64, 128};
@@ -12425,17 +12444,27 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-
     const uint32_t n_kv      = k->ne[2];
     const uint32_t n_heads   = q->ne[1];
     const uint32_t n_tokens  = q->ne[2];
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
+    // opt-in (GGML_VK_LI_COOPMAT=1): prompt batches score 32 tokens per workgroup with matrix tiles
+    // (lightning_indexer_cm1.comp), otherwise 8 per workgroup (lightning_indexer.comp). Slower than the scalar
+    // shader on an Arc B70, see the commit message.
+    static const bool li_cm1_enable = getenv("GGML_VK_LI_COOPMAT") != nullptr && atoi(getenv("GGML_VK_LI_COOPMAT")) != 0;
+    vk_pipeline pipeline_cm1 = ctx->device->pipeline_lightning_indexer_cm1_f32[k->type];
+    const bool use_cm1 = li_cm1_enable && pipeline_cm1 != nullptr && n_tokens >= 32;
+    if (use_cm1) {
+        pipeline = pipeline_cm1;
+    }
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    // one workgroup per tile of 64 keys and 8 (32) tokens
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, use_cm1 ? 32 : 8);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
