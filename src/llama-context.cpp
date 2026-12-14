@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -347,6 +348,9 @@ llama_context::llama_context(
     cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
     cparams.auto_fhc           = true;
+
+    // the backend running the attention over K/V row lists may lower it, see resolve_fused_ops
+    cparams.kv_rows_group = 8;
 
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
@@ -691,7 +695,9 @@ llama_context::~llama_context() {
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
     const char * func = __func__;
+    ggml_backend_dev_t probe_device = nullptr; // device of the last probed fused op
     auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled) {
+        probe_device = nullptr;
         if (!enabled) {
             return;
         }
@@ -728,6 +734,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 device_mismatch = true;
                 break;
             }
+            probe_device = device_fused;
         }
 
         if (device_mismatch) {
@@ -749,6 +756,28 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
+
+        // tokens per row list of a prompt: the backend that runs the attention over the lists may prefer a group
+        // (backend feature KV_ROWS_GROUP), LLAMA_KV_ROWS_GROUP overrides it
+        if (cparams.fused_kv_rows && probe_device) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(probe_device);
+            auto * get_features = reg ? (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features") : nullptr;
+            if (get_features) {
+                for (ggml_backend_feature * f = get_features(reg); f->name; f++) {
+                    if (strcmp(f->name, "KV_ROWS_GROUP") == 0) {
+                        cparams.kv_rows_group = (uint32_t) std::clamp(atoi(f->value), 1, 32);
+                    }
+                }
+            }
+        }
+        const char * s = getenv("LLAMA_KV_ROWS_GROUP");
+        s = s ? s : getenv("LLAMA_QSA_GROUP"); // earlier name
+        if (s) {
+            cparams.kv_rows_group = (uint32_t) std::clamp(atoi(s), 1, 32);
+        }
+        if (cparams.fused_kv_rows) {
+            LLAMA_LOG_INFO("%s: K/V row lists of a prompt group %u tokens\n", func, cparams.kv_rows_group);
+        }
     }
 
     if (cparams.auto_fhc) {

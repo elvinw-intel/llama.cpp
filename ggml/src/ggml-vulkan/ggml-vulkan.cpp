@@ -9941,7 +9941,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // K/V row lists often end in padding that the mask hides, so use it for them even with few rows per list.
     // With GQA every tile reads the mask opt bits of row block 0, so that block has to hold all query rows.
     bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
-                        && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
+                        && (nem0 * nem1 > 32768 || use_kv_rows) && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
@@ -18858,8 +18858,23 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+// KV_ROWS_GROUP: the tokens per K/V row list that the flash attention prefers for a prompt. The kernel folds the GQA
+// heads of one token into its row tile, so one token per list already fills the tile; a list shared by more tokens
+// is the union of their selections and makes each token scan the cells of the others.
+static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t reg) {
+    UNUSED(reg);
+    static ggml_backend_feature features[] = {
+        { "KV_ROWS_GROUP", "1" },
+        { nullptr, nullptr },
+    };
+    return features;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_get_features") == 0) {
+        return (void *) ggml_backend_vk_get_features;
+    }
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *) ggml_backend_vk_comm_init;
