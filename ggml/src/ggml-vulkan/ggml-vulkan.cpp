@@ -4507,6 +4507,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const char * li_data = device->fp16 ? lightning_indexer_f32_data : lightning_indexer_f32_fp32_data;
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
+    // f16 tiles of the device's coopmat shape with f32 accumulation; must match the shared arrays of
+    // lightning_indexer_cm1.comp (64 keys, 32 tokens, head size 128 per workgroup)
+    {
+        const uint32_t li_cm1_shmem = 64 * 34 * 8 + 32 * 34 * 8 + 2 * 64 * 36 * 4 + 32 * 4 + 16 * 2;
+        const uint32_t tm = device->coopmat_m, tn = device->coopmat_n, tk = device->coopmat_k;
+        const bool shape_ok = tm > 0 && tn > 0 && tk > 0 && 64 % tm == 0 && 32 % tn == 0 && 128 % tk == 0 && tk % 4 == 0 && tn % 4 == 0;
+        if (device->coopmat_support && device->coopmat_acc_f32_support && shape_ok && device->fp16 &&
+            li_cm1_shmem <= device->properties.limits.maxComputeSharedMemorySize) {
+            // Intel and RDNA run the matrix instructions on their narrow subgroups
+            const bool narrow = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_AMD) && device->subgroup_size_control;
+            const uint32_t sg = narrow ? device->subgroup_min_size : device->subgroup_size;
+            for (ggml_type k_type : lightning_indexer_k_types) {
+                const std::string name = "lightning_indexer_cm1_" + std::string(ggml_type_name(k_type)) + "_k_f32";
+                ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_cm1_f32[k_type], name.c_str(), lightning_indexer_f32_cm1_len, lightning_indexer_f32_cm1_data,
+                                        "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), 4 * sg, tm, tn, tk}, 1, true,
+                                        device->subgroup_size_control, device->subgroup_size_control ? sg : 0);
+            }
+        }
+    }
 
     {
         const uint32_t gdn_sizes[] = {16, 32, 64, 128};
@@ -9941,7 +9960,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // K/V row lists often end in padding that the mask hides, so use it for them even with few rows per list.
     // With GQA every tile reads the mask opt bits of row block 0, so that block has to hold all query rows.
     bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
-                        && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
+                        && (nem0 * nem1 > 32768 || use_kv_rows) && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
@@ -12425,17 +12444,27 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-
     const uint32_t n_kv      = k->ne[2];
     const uint32_t n_heads   = q->ne[1];
     const uint32_t n_tokens  = q->ne[2];
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
+    // opt-in (GGML_VK_LI_COOPMAT=1): prompt batches score 32 tokens per workgroup with matrix tiles
+    // (lightning_indexer_cm1.comp), otherwise 8 per workgroup (lightning_indexer.comp). Slower than the scalar
+    // shader on an Arc B70, see the commit message.
+    static const bool li_cm1_enable = getenv("GGML_VK_LI_COOPMAT") != nullptr && atoi(getenv("GGML_VK_LI_COOPMAT")) != 0;
+    vk_pipeline pipeline_cm1 = ctx->device->pipeline_lightning_indexer_cm1_f32[k->type];
+    const bool use_cm1 = li_cm1_enable && pipeline_cm1 != nullptr && n_tokens >= 32;
+    if (use_cm1) {
+        pipeline = pipeline_cm1;
+    }
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    // one workgroup per tile of 64 keys and 8 (32) tokens
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, use_cm1 ? 32 : 8);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
@@ -13699,8 +13728,17 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t k = dst->ne[0];
 
     // tournament path is faster where it fits; use radix-select only past its k limit
+    // a large k (the qwen4exp indexer: 512 of n_kv/4 pools per token) is faster with radix-select, the tournament
+    // halves only down to k per pass. One row past ~48k columns is still faster with the tournament.
+    // GGML_VK_TOPK_RADIX_MIN_COLS=n overrides: radix for ncols >= n and k >= 64 at any row count, 0 disables
+    static const int64_t radix_min_cols = [] {
+        const char * s = getenv("GGML_VK_TOPK_RADIX_MIN_COLS");
+        return s ? (int64_t) std::strtoul(s, nullptr, 10) : (int64_t) -1;
+    }();
+    const bool radix_wide = radix_min_cols < 0 ? ncols >= 2048 && ((nrows >= 2 && k >= 128) || (k >= 256 && ncols <= 49152))
+                                               : (radix_min_cols > 0 && ncols >= radix_min_cols && k >= 64);
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    if (radix_wide || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
@@ -18849,8 +18887,23 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+// KV_ROWS_GROUP: the tokens per K/V row list that the flash attention prefers for a prompt. The kernel folds the GQA
+// heads of one token into its row tile, so one token per list already fills the tile; a list shared by more tokens
+// is the union of their selections and makes each token scan the cells of the others.
+static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t reg) {
+    UNUSED(reg);
+    static ggml_backend_feature features[] = {
+        { "KV_ROWS_GROUP", "1" },
+        { nullptr, nullptr },
+    };
+    return features;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_get_features") == 0) {
+        return (void *) ggml_backend_vk_get_features;
+    }
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *) ggml_backend_vk_comm_init;

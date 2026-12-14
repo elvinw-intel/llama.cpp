@@ -819,6 +819,8 @@ void process_shaders() {
         }
         string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict, fp16);
     }
+    string_to_spv("lightning_indexer_f32", "lightning_indexer_cm1.comp",
+        {{"DATA_A_IQ4_NL", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"FLOAT16", "1"}}, true, true);
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 

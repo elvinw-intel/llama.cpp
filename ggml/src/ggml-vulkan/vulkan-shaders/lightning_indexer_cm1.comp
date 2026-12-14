@@ -1,0 +1,175 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+
+#define BINDING_IDX_K 0u
+
+#include "types.glsl"
+#include "fa_types.glsl"
+#define FaTypeV GGML_TYPE_F32
+
+layout(constant_id = 0) const uint FaTypeK = GGML_TYPE_F32;
+layout(constant_id = 1) const uint FaBlockBytesK = 4;
+layout(constant_id = 2) const uint WG_SIZE = 128;
+// the matrix shape the device reports for f16 x f16 -> f32 (M keys, N tokens, K head elements)
+layout(constant_id = 3) const uint TM = 16;
+layout(constant_id = 4) const uint TN = 16;
+layout(constant_id = 5) const uint TK = 16;
+
+#include "flash_attn_dequant.glsl"
+
+// Cooperative-matrix variant of lightning_indexer.comp for prompt batches.
+// One workgroup scores BK keys against BT tokens. The keys are staged once as f16, then for each head the queries
+// are staged as f16, S = K * Q^T is computed with TM x TN x TK matrix tiles (f32 accumulation), and relu(S) * w is
+// added to the score tile in shared memory. The subgroups split the (BK / TM) x (BT / TN) output tiles.
+#define HEAD_SIZE 128
+#define BK        64
+#define BT        32
+
+layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
+layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
+layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+// row strides in f16vec4 (keys, queries) and floats (scores), padded against bank conflicts
+#define KS4 (HEAD_SIZE / 4 + 2)
+#define QS4 (HEAD_SIZE / 4 + 2)
+#define SFS (BT + 4)
+
+shared f16vec4 k_tile[BK * KS4];
+shared f16vec4 q_tile[BT * QS4];
+shared float   s_tile[BK * SFS]; // S of the current head, [key][token]
+shared float   acc[BK * SFS];    // sum over the heads of relu(S) * w
+shared float   w_tile[BT];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ik0 = gl_WorkGroupID.x * BK;
+    const uint t0  = gl_WorkGroupID.y * BT;
+    const uint s   = gl_WorkGroupID.z;
+
+    if (fa_type_needs_shmem(FaTypeK)) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+
+    const uint k_block_elems = fa_block_elems(FaTypeK);
+    const uint k_elem_bytes = FaBlockBytesK / k_block_elems;
+
+    // stage the key tile, rows past n_kv are zero
+    for (uint i = tid; i < BK * HEAD_SIZE / 4; i += WG_SIZE) {
+        const uint r = i / (HEAD_SIZE / 4);
+        const uint c4 = i % (HEAD_SIZE / 4);
+
+        vec4 v = vec4(0.0);
+        if (ik0 + r < n_kv) {
+            const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
+            const uint e = k_offset / k_elem_bytes + c4 * 4;
+
+            if (FaTypeK == GGML_TYPE_F16) {
+                v = vec4(k_f16[e], k_f16[e + 1], k_f16[e + 2], k_f16[e + 3]);
+            } else if (FaTypeK == GGML_TYPE_F32) {
+                v = vec4(k_f32[e], k_f32[e + 1], k_f32[e + 2], k_f32[e + 3]);
+            } else if (FaTypeK == GGML_TYPE_BF16) {
+                v = bf16_to_fp32(uvec4(k_bf16[e], k_bf16[e + 1], k_bf16[e + 2], k_bf16[e + 3]));
+            } else {
+                v = dequantize4((c4 * 4) / k_block_elems, (c4 * 4) % k_block_elems, k_offset / FaBlockBytesK, BINDING_IDX_K);
+            }
+        }
+        k_tile[r * KS4 + c4] = f16vec4(v);
+    }
+
+    for (uint i = tid; i < BK * SFS; i += WG_SIZE) {
+        acc[i] = 0.0;
+    }
+
+    for (uint h = 0; h < n_heads; ++h) {
+        // the previous head is fully consumed and, on the first pass, the key tile is complete
+        barrier();
+
+        for (uint i = tid; i < BT * HEAD_SIZE / 4; i += WG_SIZE) {
+            const uint r = i / (HEAD_SIZE / 4);
+            const uint c4 = i % (HEAD_SIZE / 4);
+            const uint t = t0 + r;
+
+            vec4 v = vec4(0.0);
+            if (t < n_tokens) {
+                const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
+                v = vec4(q[q_base], q[q_base + 1], q[q_base + 2], q[q_base + 3]);
+            }
+            q_tile[r * QS4 + c4] = f16vec4(v);
+        }
+        if (tid < BT) {
+            const uint t = t0 + tid;
+            w_tile[tid] = t < n_tokens ? weights[h + t * w_nb1 + s * w_nb3] : 0.0;
+        }
+
+        barrier();
+
+        // S[key][token] = sum_d K[key][d] * Q[token][d]
+        for (uint tile = gl_SubgroupID; tile < (BK / TM) * (BT / TN); tile += gl_NumSubgroups) {
+            const uint kt = tile % (BK / TM);
+            const uint tt = tile / (BK / TM);
+            coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> S = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
+            coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> KMat;
+            coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> QMat;
+
+            [[unroll]] for (uint d = 0; d < HEAD_SIZE / TK; ++d) {
+                coopMatLoad(KMat, k_tile, kt * TM * KS4 + d * TK / 4, KS4, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(QMat, q_tile, tt * TN * QS4 + d * TK / 4, QS4, gl_CooperativeMatrixLayoutColumnMajor);
+                S = coopMatMulAdd(KMat, QMat, S);
+            }
+
+            coopMatStore(S, s_tile, kt * TM * SFS + tt * TN, SFS, gl_CooperativeMatrixLayoutRowMajor);
+        }
+
+        barrier();
+
+        for (uint i = tid; i < BK * BT; i += WG_SIZE) {
+            const uint r = i % BK;
+            const uint c = i / BK;
+            acc[r * SFS + c] += max(s_tile[r * SFS + c], 0.0) * w_tile[c];
+        }
+    }
+
+    barrier();
+
+    // consecutive invocations write consecutive keys of one token
+    for (uint i = tid; i < BK * BT; i += WG_SIZE) {
+        const uint r = i % BK;
+        const uint c = i / BK;
+        const uint ik = ik0 + r;
+        const uint t  = t0 + c;
+        if (ik < n_kv && t < n_tokens) {
+            const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+            dst[ik + t * d_nb1 + s * d_nb3] = acc[r * SFS + c] + float(mask[mask_offset]);
+        }
+    }
+}
